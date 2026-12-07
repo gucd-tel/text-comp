@@ -1266,10 +1266,55 @@ function zoomImagePanel(panelId, direction) {
   panel.imageZoom = nextZoom;
   const pane = elements.workspace.querySelector(`[data-panel-id="${panelId}"]`);
   pane.querySelector('.rendered-images').style.setProperty('--image-width', `${nextZoom}%`);
+  pane.classList.toggle('image-zoomed', nextZoom > 100);
   pane.querySelector('.image-zoom-level').textContent = `${nextZoom}%`;
   pane.querySelector('[data-panel-action="zoom-out"]').disabled = nextZoom === IMAGE_ZOOM_MIN;
   pane.querySelector('[data-panel-action="zoom-in"]').disabled = nextZoom === IMAGE_ZOOM_MAX;
   persistTransientPanelState(dirtyOnStart);
+}
+
+function enableImagePanelDrag(renderedView) {
+  let drag = null;
+
+  renderedView.addEventListener('pointerdown', (event) => {
+    if (viewMode !== 'render' || !renderedView.closest('.pane').classList.contains('image-zoomed') || drag ||
+        event.pointerType === 'touch' || !event.isPrimary || event.button !== 0 ||
+        !event.target.closest('.rendered-images') || event.target.closest('button, a')) {
+      return;
+    }
+
+    drag = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      scrollLeft: renderedView.scrollLeft,
+      scrollTop: renderedView.scrollTop
+    };
+    renderedView.setPointerCapture(event.pointerId);
+    renderedView.classList.add('image-dragging');
+    event.preventDefault();
+  });
+
+  renderedView.addEventListener('pointermove', (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    renderedView.scrollLeft = drag.scrollLeft - (event.clientX - drag.x);
+    renderedView.scrollTop = drag.scrollTop - (event.clientY - drag.y);
+  });
+
+  const endDrag = (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    drag = null;
+    renderedView.classList.remove('image-dragging');
+    if (renderedView.hasPointerCapture(event.pointerId)) {
+      renderedView.releasePointerCapture(event.pointerId);
+    }
+  };
+  renderedView.addEventListener('pointerup', endDrag);
+  renderedView.addEventListener('pointercancel', endDrag);
+  renderedView.addEventListener('lostpointercapture', endDrag);
+  renderedView.addEventListener('dragstart', (event) => {
+    if (renderedView.closest('.pane').classList.contains('image-zoomed')) event.preventDefault();
+  });
 }
 
 function handlePanelActionClick(e) {
@@ -1332,6 +1377,8 @@ function renderWorkspace() {
     const renderedView = pane.querySelector('.rendered-view');
     if (panel.type === PANEL_TYPE_IMAGES) {
       pane.querySelector('.rendered-images').style.setProperty('--image-width', `${panel.imageZoom}%`);
+      pane.classList.toggle('image-zoomed', panel.imageZoom > 100);
+      enableImagePanelDrag(renderedView);
       pane.addEventListener('paste', handleImagePaste);
       pane.addEventListener('dragover', handleImageDragOver);
       pane.addEventListener('dragleave', (event) => {

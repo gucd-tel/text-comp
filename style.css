@@ -643,6 +643,15 @@ input {
   overflow-x: auto;
 }
 
+.image-zoomed .rendered-images {
+  cursor: grab;
+  user-select: none;
+}
+
+.image-zoomed .image-dragging .rendered-images {
+  cursor: grabbing;
+}
+
 /* Split Column / Divider */
 .divider-column {
   width: 10px;
