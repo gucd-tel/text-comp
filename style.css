@@ -440,6 +440,23 @@ input {
   box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
 }
 
+.header-btn.scroll-lock-active {
+  color: #ffffff;
+  background-color: var(--accent-blue);
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 3px var(--accent-glow);
+}
+
+.header-btn.scroll-lock-active:hover:not(:disabled) {
+  background-color: var(--accent-blue-hover);
+  border-color: var(--accent-blue-hover);
+}
+
+.header-btn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .danger-btn {
   color: #ffffff;
   background-color: #b91c1c;

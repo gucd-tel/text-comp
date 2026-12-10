@@ -42,6 +42,7 @@ const elements = {
   btnAddPanel: document.getElementById('btn-add-panel'),
   btnAddImagePanel: document.getElementById('btn-add-image-panel'),
   btnDeletePanel: document.getElementById('btn-delete-panel'),
+  btnLockScroll: document.getElementById('btn-lock-scroll'),
   btnResetLayout: document.getElementById('btn-reset-layout'),
   btnClear: document.getElementById('btn-clear'),
   deleteConfirmModal: document.getElementById('delete-confirm-modal'),
@@ -68,6 +69,17 @@ let pendingNameMode = null;
 let scrollSaveTimers = new Map();
 let isRestoringScroll = false;
 let restoreScrollTimer = null;
+let isScrollLocked = false;
+let isScrollUnlockKeyHeld = false;
+let scrollLockAnchors = {
+  editor: new Map(),
+  render: new Map()
+};
+let scrollLockLastSync = {
+  editor: { driverId: null, delta: 0 },
+  render: { driverId: null, delta: 0 }
+};
+let pendingProgrammaticScroll = new Map();
 let topbarRevealTimer = null;
 let didCheckForUpdate = false;
 let lastActiveElementBeforeModal = null;
@@ -541,6 +553,7 @@ function handleModalFocusTrap(e, modalContainer) {
 
 function applyEntry(entry) {
   clearAllScrollSaveTimers();
+  setScrollLocked(false);
   panels = clonePanels(entry.panels);
   paneSizes = Array.isArray(entry.layout) ? [...entry.layout] : equalPaneSizes(panels.length);
   viewMode = entry.viewMode === 'render' ? 'render' : 'edit';
@@ -791,6 +804,11 @@ function performRender() {
   });
 
   panels.forEach(restorePanelScroll);
+
+  if (isScrollLocked) {
+    pendingProgrammaticScroll.clear();
+    captureScrollLockAnchors();
+  }
 }
 
 function setDirty(dirty) {
@@ -1096,6 +1114,167 @@ function schedulePanelScrollSave(panelId, source, scrollTop) {
   scrollSaveTimers.set(panelId, { id, dirtyOnStart });
 }
 
+function getTextPanels() {
+  return panels.filter((panel) => panel.type !== PANEL_TYPE_IMAGES);
+}
+
+function getPanelScrollElement(panelId, source) {
+  const pane = elements.workspace.querySelector(`[data-panel-id="${panelId}"]`);
+
+  if (!pane) {
+    return null;
+  }
+
+  return source === 'render' ? pane.querySelector('.rendered-view') : pane.querySelector('textarea');
+}
+
+function resetScrollLockTracking() {
+  scrollLockAnchors.editor.clear();
+  scrollLockAnchors.render.clear();
+  scrollLockLastSync.editor = { driverId: null, delta: 0 };
+  scrollLockLastSync.render = { driverId: null, delta: 0 };
+  pendingProgrammaticScroll.clear();
+}
+
+function captureScrollLockAnchors(sources = ['editor', 'render']) {
+  const textPanels = getTextPanels();
+
+  sources.forEach((source) => {
+    const anchors = scrollLockAnchors[source];
+    anchors.clear();
+    scrollLockLastSync[source] = { driverId: null, delta: 0 };
+
+    textPanels.forEach((panel) => {
+      const scrollEl = getPanelScrollElement(panel.id, source);
+      const fallbackScroll = source === 'render' ? panel.renderScrollTop : panel.editorScrollTop;
+      anchors.set(panel.id, scrollEl ? scrollEl.scrollTop : (fallbackScroll || 0));
+    });
+  });
+}
+
+function updateScrollLockButton() {
+  const canLock = getTextPanels().length >= 2;
+
+  if (!canLock && isScrollLocked) {
+    isScrollLocked = false;
+    resetScrollLockTracking();
+  }
+
+  if (!elements.btnLockScroll) {
+    return;
+  }
+
+  elements.btnLockScroll.disabled = !canLock;
+  elements.btnLockScroll.classList.toggle('scroll-lock-active', isScrollLocked);
+  elements.btnLockScroll.setAttribute('aria-pressed', String(isScrollLocked));
+}
+
+function setScrollLocked(locked) {
+  const nextLocked = Boolean(locked) && getTextPanels().length >= 2;
+  isScrollLocked = nextLocked;
+  resetScrollLockTracking();
+
+  if (isScrollLocked) {
+    captureScrollLockAnchors();
+  }
+
+  updateScrollLockButton();
+}
+
+function toggleScrollLock() {
+  setScrollLocked(!isScrollLocked);
+}
+
+function updateScrollUnlockKeyState(e) {
+  isScrollUnlockKeyHeld = Boolean(e.altKey || e.shiftKey);
+}
+
+function handlePanelScroll(panelId, source, scrollTop) {
+  const panel = panels.find((item) => item.id === panelId);
+  const prevScrollTop = panel
+    ? (source === 'render' ? panel.renderScrollTop : panel.editorScrollTop)
+    : scrollTop;
+
+  schedulePanelScrollSave(panelId, source, scrollTop);
+
+  if (!isScrollLocked || isRestoringScroll || !panel || panel.type === PANEL_TYPE_IMAGES) {
+    return;
+  }
+
+  const pendingKey = `${panelId}:${source}`;
+  const pending = pendingProgrammaticScroll.get(pendingKey);
+
+  if (pending) {
+    pendingProgrammaticScroll.delete(pendingKey);
+
+    if (performance.now() - pending.time < 250 && Math.abs(scrollTop - pending.target) <= 2) {
+      return;
+    }
+  }
+
+  if (isScrollUnlockKeyHeld) {
+    captureScrollLockAnchors([source]);
+    return;
+  }
+
+  const textPanels = getTextPanels();
+
+  if (textPanels.length < 2) {
+    return;
+  }
+
+  const anchors = scrollLockAnchors[source];
+  const lastSync = scrollLockLastSync[source];
+
+  if (!anchors.has(panelId)) {
+    captureScrollLockAnchors([source]);
+    anchors.set(panelId, prevScrollTop);
+  } else if (lastSync.driverId && lastSync.driverId !== panelId) {
+    const expectedBeforeMove = anchors.get(panelId) + lastSync.delta;
+
+    if (Math.abs(prevScrollTop - expectedBeforeMove) > 2) {
+      textPanels.forEach((otherPanel) => {
+        if (otherPanel.id === panelId) {
+          anchors.set(otherPanel.id, prevScrollTop);
+        } else {
+          const otherEl = getPanelScrollElement(otherPanel.id, source);
+          anchors.set(otherPanel.id, otherEl ? otherEl.scrollTop : 0);
+        }
+      });
+    }
+  }
+
+  const delta = scrollTop - anchors.get(panelId);
+  scrollLockLastSync[source] = { driverId: panelId, delta };
+
+  textPanels.forEach((otherPanel) => {
+    if (otherPanel.id === panelId) {
+      return;
+    }
+
+    const otherEl = getPanelScrollElement(otherPanel.id, source);
+
+    if (!otherEl) {
+      return;
+    }
+
+    const otherAnchor = anchors.has(otherPanel.id) ? anchors.get(otherPanel.id) : otherEl.scrollTop;
+    const maxScroll = Math.max(0, otherEl.scrollHeight - otherEl.clientHeight);
+    const target = Math.max(0, Math.min(maxScroll, otherAnchor + delta));
+
+    if (Math.abs(otherEl.scrollTop - target) <= 0.5) {
+      return;
+    }
+
+    pendingProgrammaticScroll.set(`${otherPanel.id}:${source}`, {
+      target,
+      time: performance.now()
+    });
+    otherEl.scrollTop = target;
+    schedulePanelScrollSave(otherPanel.id, source, otherEl.scrollTop);
+  });
+}
+
 function handleTextareaPaste(e) {
   if (Array.from(e.clipboardData?.files || []).some((file) => file.type.startsWith('image/'))) return;
   const textarea = e.target;
@@ -1221,6 +1400,13 @@ function clearPanelById(panelId) {
 
   if (viewMode === 'render') {
     performRender();
+  }
+
+  updateScrollLockButton();
+
+  if (isScrollLocked) {
+    pendingProgrammaticScroll.clear();
+    captureScrollLockAnchors();
   }
 }
 
@@ -1390,8 +1576,8 @@ function renderWorkspace() {
     textarea.addEventListener('input', () => setDirty(true));
     textarea.addEventListener('keydown', handleTextareaTab);
     textarea.addEventListener('paste', handleTextareaPaste);
-    textarea.addEventListener('scroll', () => schedulePanelScrollSave(panel.id, 'editor', textarea.scrollTop));
-    renderedView.addEventListener('scroll', () => schedulePanelScrollSave(panel.id, 'render', renderedView.scrollTop));
+    textarea.addEventListener('scroll', () => handlePanelScroll(panel.id, 'editor', textarea.scrollTop));
+    renderedView.addEventListener('scroll', () => handlePanelScroll(panel.id, 'render', renderedView.scrollTop));
     pane.querySelectorAll('.panel-action-btn').forEach((button) => {
       button.addEventListener('click', handlePanelActionClick);
     });
@@ -1410,6 +1596,13 @@ function renderWorkspace() {
 
   if (viewMode === 'render') {
     performRender();
+  }
+
+  updateScrollLockButton();
+
+  if (isScrollLocked) {
+    pendingProgrammaticScroll.clear();
+    captureScrollLockAnchors();
   }
 }
 
@@ -1465,6 +1658,11 @@ function setViewMode(mode) {
   });
 
   panels.forEach(restorePanelScroll);
+
+  if (isScrollLocked) {
+    pendingProgrammaticScroll.clear();
+    captureScrollLockAnchors();
+  }
 }
 
 function addPanelOfType(panelType) {
@@ -1697,6 +1895,7 @@ function handleDividerKeyboard(e) {
 
 function clearAllData() {
   cancelDeleteMode();
+  setScrollLocked(false);
   collectPanelValues();
   panels = panels.map((panel) => ({
     ...panel,
@@ -2157,6 +2356,7 @@ function setupListeners() {
   });
   elements.btnModeEdit.addEventListener('click', () => setViewMode('edit'));
   elements.btnModeRender.addEventListener('click', () => setViewMode('render'));
+  elements.btnLockScroll.addEventListener('click', toggleScrollLock);
   elements.btnResetLayout.addEventListener('click', resetLayout);
 
   elements.btnClear.addEventListener('click', () => {
@@ -2208,6 +2408,14 @@ function setupListeners() {
       }
     }
   });
+
+  window.addEventListener('keydown', updateScrollUnlockKeyState);
+  window.addEventListener('keyup', updateScrollUnlockKeyState);
+  window.addEventListener('blur', () => {
+    isScrollUnlockKeyHeld = false;
+  });
+  elements.workspace.addEventListener('wheel', updateScrollUnlockKeyState, { passive: true });
+  elements.workspace.addEventListener('pointerdown', updateScrollUnlockKeyState, { passive: true });
 
   window.addEventListener('resize', () => {
     updatePanelLayoutClasses();
