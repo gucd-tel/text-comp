@@ -43,6 +43,7 @@ const elements = {
   btnAddImagePanel: document.getElementById('btn-add-image-panel'),
   btnDeletePanel: document.getElementById('btn-delete-panel'),
   btnLockScroll: document.getElementById('btn-lock-scroll'),
+  btnLockScrollLabel: document.getElementById('btn-lock-scroll-label'),
   btnResetLayout: document.getElementById('btn-reset-layout'),
   btnClear: document.getElementById('btn-clear'),
   deleteConfirmModal: document.getElementById('delete-confirm-modal'),
@@ -54,7 +55,12 @@ const elements = {
   nameModalLabel: document.getElementById('name-modal-label'),
   nameModalInput: document.getElementById('name-modal-input'),
   btnNameCancel: document.getElementById('btn-name-cancel'),
-  btnNameConfirm: document.getElementById('btn-name-confirm')
+  btnNameConfirm: document.getElementById('btn-name-confirm'),
+  scrollLockModal: document.getElementById('scroll-lock-modal'),
+  scrollLockPanelList: document.getElementById('scroll-lock-panel-list'),
+  btnScrollLockUnlock: document.getElementById('btn-scroll-lock-unlock'),
+  btnScrollLockCancel: document.getElementById('btn-scroll-lock-cancel'),
+  btnScrollLockConfirm: document.getElementById('btn-scroll-lock-confirm')
 };
 
 let panels = [];
@@ -70,6 +76,7 @@ let scrollSaveTimers = new Map();
 let isRestoringScroll = false;
 let restoreScrollTimer = null;
 let isScrollLocked = false;
+let lockedScrollPanelIds = new Set();
 let isScrollUnlockKeyHeld = false;
 let scrollLockAnchors = {
   editor: new Map(),
@@ -1118,6 +1125,10 @@ function getTextPanels() {
   return panels.filter((panel) => panel.type !== PANEL_TYPE_IMAGES);
 }
 
+function getLockedTextPanels() {
+  return getTextPanels().filter((panel) => lockedScrollPanelIds.has(panel.id));
+}
+
 function getPanelScrollElement(panelId, source) {
   const pane = elements.workspace.querySelector(`[data-panel-id="${panelId}"]`);
 
@@ -1126,6 +1137,22 @@ function getPanelScrollElement(panelId, source) {
   }
 
   return source === 'render' ? pane.querySelector('.rendered-view') : pane.querySelector('textarea');
+}
+
+function getPanelPreviewText(panel) {
+  const pane = elements.workspace.querySelector(`[data-panel-id="${panel.id}"]`);
+  const textarea = pane ? pane.querySelector('textarea') : null;
+  const rawText = textarea ? textarea.value : (panel.text || '');
+  const firstLine = rawText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+
+  if (!firstLine) {
+    return 'Empty';
+  }
+
+  return firstLine.length > 48 ? `${firstLine.slice(0, 48)}...` : firstLine;
 }
 
 function resetScrollLockTracking() {
@@ -1137,14 +1164,14 @@ function resetScrollLockTracking() {
 }
 
 function captureScrollLockAnchors(sources = ['editor', 'render']) {
-  const textPanels = getTextPanels();
+  const lockedPanels = getLockedTextPanels();
 
   sources.forEach((source) => {
     const anchors = scrollLockAnchors[source];
     anchors.clear();
     scrollLockLastSync[source] = { driverId: null, delta: 0 };
 
-    textPanels.forEach((panel) => {
+    lockedPanels.forEach((panel) => {
       const scrollEl = getPanelScrollElement(panel.id, source);
       const fallbackScroll = source === 'render' ? panel.renderScrollTop : panel.editorScrollTop;
       anchors.set(panel.id, scrollEl ? scrollEl.scrollTop : (fallbackScroll || 0));
@@ -1152,13 +1179,27 @@ function captureScrollLockAnchors(sources = ['editor', 'render']) {
   });
 }
 
-function updateScrollLockButton() {
-  const canLock = getTextPanels().length >= 2;
+function pruneLockedScrollPanels() {
+  const validIds = new Set(getTextPanels().map((panel) => panel.id));
 
-  if (!canLock && isScrollLocked) {
+  Array.from(lockedScrollPanelIds).forEach((id) => {
+    if (!validIds.has(id)) {
+      lockedScrollPanelIds.delete(id);
+    }
+  });
+
+  if (lockedScrollPanelIds.size < 2) {
+    lockedScrollPanelIds.clear();
     isScrollLocked = false;
     resetScrollLockTracking();
+  } else {
+    isScrollLocked = true;
   }
+}
+
+function updateScrollLockButton() {
+  pruneLockedScrollPanels();
+  const canLock = getTextPanels().length >= 2;
 
   if (!elements.btnLockScroll) {
     return;
@@ -1167,12 +1208,31 @@ function updateScrollLockButton() {
   elements.btnLockScroll.disabled = !canLock;
   elements.btnLockScroll.classList.toggle('scroll-lock-active', isScrollLocked);
   elements.btnLockScroll.setAttribute('aria-pressed', String(isScrollLocked));
+
+  if (elements.btnLockScrollLabel) {
+    elements.btnLockScrollLabel.textContent = isScrollLocked
+      ? `Locked (${lockedScrollPanelIds.size})`
+      : 'Lock Scroll';
+  }
 }
 
-function setScrollLocked(locked) {
-  const nextLocked = Boolean(locked) && getTextPanels().length >= 2;
-  isScrollLocked = nextLocked;
+function setScrollLocked(locked, panelIds = null) {
   resetScrollLockTracking();
+  lockedScrollPanelIds.clear();
+
+  if (locked) {
+    const textPanels = getTextPanels();
+    const validIds = new Set(textPanels.map((panel) => panel.id));
+    const chosenIds = Array.isArray(panelIds)
+      ? panelIds.filter((id) => validIds.has(id))
+      : textPanels.map((panel) => panel.id);
+
+    if (chosenIds.length >= 2) {
+      chosenIds.forEach((id) => lockedScrollPanelIds.add(id));
+    }
+  }
+
+  isScrollLocked = lockedScrollPanelIds.size >= 2;
 
   if (isScrollLocked) {
     captureScrollLockAnchors();
@@ -1181,8 +1241,102 @@ function setScrollLocked(locked) {
   updateScrollLockButton();
 }
 
-function toggleScrollLock() {
-  setScrollLocked(!isScrollLocked);
+function updateScrollLockConfirmState() {
+  if (!elements.scrollLockPanelList || !elements.btnScrollLockConfirm) {
+    return;
+  }
+
+  const checkedCount = elements.scrollLockPanelList.querySelectorAll('input[type="checkbox"]:checked').length;
+  elements.btnScrollLockConfirm.disabled = checkedCount < 2;
+}
+
+function openScrollLockModal() {
+  const textPanels = getTextPanels();
+
+  if (textPanels.length < 2 || !elements.scrollLockModal || !elements.scrollLockPanelList) {
+    return;
+  }
+
+  closeAllLibraryDropdowns();
+  cancelDeleteMode();
+  saveFocusBeforeModal();
+
+  elements.scrollLockPanelList.innerHTML = '';
+
+  panels.forEach((panel, index) => {
+    if (panel.type === PANEL_TYPE_IMAGES) {
+      return;
+    }
+
+    const label = document.createElement('label');
+    label.className = 'scroll-lock-option';
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = panel.id;
+    checkbox.checked = isScrollLocked ? lockedScrollPanelIds.has(panel.id) : true;
+    checkbox.addEventListener('change', updateScrollLockConfirmState);
+
+    const textWrap = document.createElement('span');
+    textWrap.className = 'scroll-lock-option-text';
+
+    const title = document.createElement('span');
+    title.className = 'scroll-lock-option-title';
+    title.textContent = `Panel ${index + 1}`;
+
+    const preview = document.createElement('span');
+    preview.className = 'scroll-lock-option-preview';
+    preview.textContent = getPanelPreviewText(panel);
+
+    textWrap.appendChild(title);
+    textWrap.appendChild(preview);
+    label.appendChild(checkbox);
+    label.appendChild(textWrap);
+    elements.scrollLockPanelList.appendChild(label);
+  });
+
+  if (elements.btnScrollLockUnlock) {
+    elements.btnScrollLockUnlock.classList.toggle('hidden', !isScrollLocked);
+  }
+
+  updateScrollLockConfirmState();
+  elements.scrollLockModal.classList.remove('hidden');
+
+  const firstCheckbox = elements.scrollLockPanelList.querySelector('input[type="checkbox"]');
+  if (firstCheckbox) {
+    firstCheckbox.focus();
+  }
+}
+
+function closeScrollLockModal() {
+  if (!elements.scrollLockModal) {
+    return;
+  }
+
+  elements.scrollLockModal.classList.add('hidden');
+  restoreFocusAfterModal();
+}
+
+function confirmScrollLockSelection() {
+  if (!elements.scrollLockPanelList) {
+    return;
+  }
+
+  const selectedIds = Array.from(
+    elements.scrollLockPanelList.querySelectorAll('input[type="checkbox"]:checked')
+  ).map((input) => input.value);
+
+  if (selectedIds.length < 2) {
+    return;
+  }
+
+  setScrollLocked(true, selectedIds);
+  closeScrollLockModal();
+}
+
+function unlockScrollFromModal() {
+  setScrollLocked(false);
+  closeScrollLockModal();
 }
 
 function updateScrollUnlockKeyState(e) {
@@ -1197,7 +1351,7 @@ function handlePanelScroll(panelId, source, scrollTop) {
 
   schedulePanelScrollSave(panelId, source, scrollTop);
 
-  if (!isScrollLocked || isRestoringScroll || !panel || panel.type === PANEL_TYPE_IMAGES) {
+  if (!isScrollLocked || isRestoringScroll || !panel || panel.type === PANEL_TYPE_IMAGES || !lockedScrollPanelIds.has(panelId)) {
     return;
   }
 
@@ -1217,9 +1371,9 @@ function handlePanelScroll(panelId, source, scrollTop) {
     return;
   }
 
-  const textPanels = getTextPanels();
+  const lockedPanels = getLockedTextPanels();
 
-  if (textPanels.length < 2) {
+  if (lockedPanels.length < 2) {
     return;
   }
 
@@ -1233,7 +1387,7 @@ function handlePanelScroll(panelId, source, scrollTop) {
     const expectedBeforeMove = anchors.get(panelId) + lastSync.delta;
 
     if (Math.abs(prevScrollTop - expectedBeforeMove) > 2) {
-      textPanels.forEach((otherPanel) => {
+      lockedPanels.forEach((otherPanel) => {
         if (otherPanel.id === panelId) {
           anchors.set(otherPanel.id, prevScrollTop);
         } else {
@@ -1247,7 +1401,7 @@ function handlePanelScroll(panelId, source, scrollTop) {
   const delta = scrollTop - anchors.get(panelId);
   scrollLockLastSync[source] = { driverId: panelId, delta };
 
-  textPanels.forEach((otherPanel) => {
+  lockedPanels.forEach((otherPanel) => {
     if (otherPanel.id === panelId) {
       return;
     }
@@ -2356,7 +2510,18 @@ function setupListeners() {
   });
   elements.btnModeEdit.addEventListener('click', () => setViewMode('edit'));
   elements.btnModeRender.addEventListener('click', () => setViewMode('render'));
-  elements.btnLockScroll.addEventListener('click', toggleScrollLock);
+  elements.btnLockScroll.addEventListener('click', openScrollLockModal);
+  elements.btnScrollLockUnlock.addEventListener('click', unlockScrollFromModal);
+  elements.btnScrollLockCancel.addEventListener('click', closeScrollLockModal);
+  elements.btnScrollLockConfirm.addEventListener('click', confirmScrollLockSelection);
+  elements.scrollLockModal.addEventListener('click', (e) => {
+    if (e.target === elements.scrollLockModal) {
+      closeScrollLockModal();
+    }
+  });
+  elements.scrollLockModal.addEventListener('keydown', (e) => {
+    handleModalFocusTrap(e, elements.scrollLockModal);
+  });
   elements.btnResetLayout.addEventListener('click', resetLayout);
 
   elements.btnClear.addEventListener('click', () => {
@@ -2399,6 +2564,8 @@ function setupListeners() {
     if (e.key === 'Escape') {
       if (isAnyLibraryDropdownOpen()) {
         closeAllLibraryDropdowns();
+      } else if (!elements.scrollLockModal.classList.contains('hidden')) {
+        closeScrollLockModal();
       } else if (!elements.nameModal.classList.contains('hidden')) {
         closeNameModal();
       } else if (!elements.deleteConfirmModal.classList.contains('hidden')) {
